@@ -493,8 +493,29 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
   var THEME_LABEL = { auto: '自動', dark: 'ダーク', light: 'ライト' };
   var themeChoice = load('mb.theme', 'auto');
   if (THEMES.indexOf(themeChoice) < 0) themeChoice = 'auto';
-  var feed = load('mb.feed', 'rt');
-  if (!FEEDS[feed]) feed = 'rt';
+  // Price feed: 'auto' (the default) shows the real-time CFD quotes while the US regular session is open
+  // and the exchange data the rest of the time, when the official close and the pre-market /
+  // after-hours prices are what quote apps show.
+  var NY_HOLIDAYS = ['2026-12-25', '2027-01-01', '2027-01-18', '2027-02-15', '2027-03-26', '2027-05-31', '2027-06-18', '2027-07-05', '2027-09-06', '2027-11-25', '2027-12-24'];
+  var NY_HALF_DAYS = ['2026-12-24', '2027-11-26'];
+  var fmtNYParts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+  function regularSession(now) {
+    var p = {};
+    fmtNYParts.formatToParts(now).forEach(function (x) { p[x.type] = x.value; });
+    if (p.weekday === 'Sat' || p.weekday === 'Sun') return false;
+    var day = p.year + '-' + p.month + '-' + p.day;
+    if (NY_HOLIDAYS.indexOf(day) >= 0) return false;
+    var mins = (Number(p.hour) % 24) * 60 + Number(p.minute);
+    // The exchange data runs 15 minutes late, so the real-time quotes stay until it has caught up with the close.
+    var close = (NY_HALF_DAYS.indexOf(day) >= 0 ? 13 : 16) * 60 + 15;
+    return mins >= 9 * 60 + 30 && mins < close;
+  }
+  var feedChoice = load('mb.feed2', 'auto');
+  if (feedChoice !== 'auto' && !FEEDS[feedChoice]) feedChoice = 'auto';
+  function resolveFeed() {
+    return feedChoice === 'auto' ? (regularSession(new Date()) ? 'rt' : 'ex') : feedChoice;
+  }
+  var feed = resolveFeed();
   var interval = load('mb.interval', 'D');
   if (!INTERVALS.some(function (i) { return i.key === interval; })) interval = 'D';
   var activeChart = load('mb.chart', 'spxl');
@@ -513,7 +534,16 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
   }
   function applyFeedLabels() {
     $('feed-tag').textContent = FEEDS[feed].tag;
-    $('feed-note').textContent = FEEDS[feed].note;
+    $('feed-note').textContent = (feedChoice === 'auto' ? '「自動」は、米国の通常取引の時間中はリアルタイムの CFD 参考値、それ以外の時間は取引所データ（終値とプレ/アフター）を表示します。' : '') + FEEDS[feed].note;
+  }
+  // In 'auto' the feed changes when the regular session opens or closes.
+  function refreshFeed() {
+    var next = resolveFeed();
+    if (next === feed) return;
+    feed = next;
+    applyFeedLabels();
+    mountStrip();
+    mountCharts();
   }
 
   // ---- TradingView widgets ----
@@ -1229,13 +1259,15 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
   // ---- start ----
   applyTheme();
   applyFeedLabels();
-  buildChoice('feed-group', [{ key: 'rt', label: FEEDS.rt.label }, { key: 'ex', label: FEEDS.ex.label }], feed, function (key) {
-    feed = key;
-    save('mb.feed', feed);
+  buildChoice('feed-group', [{ key: 'auto', label: '自動' }, { key: 'rt', label: FEEDS.rt.label }, { key: 'ex', label: FEEDS.ex.label }], feedChoice, function (key) {
+    feedChoice = key;
+    save('mb.feed2', feedChoice);
+    feed = resolveFeed();
     applyFeedLabels();
     mountStrip();
     mountCharts();
   });
+  window.setInterval(function () { if (!document.hidden) refreshFeed(); }, 30000);
   buildChoice('interval-group', INTERVALS, interval, function (key) {
     interval = key;
     save('mb.interval', interval);
@@ -1262,6 +1294,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && Date.now() - cnnLastOk > CNN_EVERY_MS) loadCnn();
     if (!document.hidden && Date.now() - memoLastTry > MEMO_EVERY_MS) loadMemo();
+    if (!document.hidden) refreshFeed();
   });
 
   $('theme-btn').addEventListener('click', function () {
