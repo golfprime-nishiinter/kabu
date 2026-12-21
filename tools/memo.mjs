@@ -5,7 +5,8 @@
 //   node tools/memo.mjs build --dir <dir>       combine the figures with the written text into daily.json
 //
 // collect reads the day's S&P 500, VIX and Fear & Greed figures from the board page itself, adds the
-// public daily history from the St. Louis Fed (FRED) and the S&P 500 sample file bundled with the
+// public daily history (the St. Louis Fed's FRED; when FRED refuses, Cboe's own daily history of the
+// S&P 500 and the VIX) and the S&P 500 sample file bundled with the
 // open-source "arch" Python package (1999-2018), and looks for past days whose market state was closest
 // to today's. Every number in the memo comes from this script; the writer only adds the words.
 // Nothing here is published as raw index history: only the memo itself goes to the daily-data branch.
@@ -22,6 +23,11 @@ const require = createRequire(import.meta.url);
 const BOARD_URL = 'https://golfprime-nishiinter.github.io/kabu/';
 const DAILY_URL = 'https://raw.githubusercontent.com/golfprime-nishiinter/kabu/daily-data/daily.json';
 const FRED_CSV = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=';
+// Used when FRED refuses the download (it has started answering this job's requests with "Access Denied").
+// Cboe publishes both as daily history files; these addresses redirect to cdn-api.cboe.com.
+const CBOE_VIX_CSV = 'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv';
+const CBOE_SPX_CSV = 'https://cdn.cboe.com/api/global/us_indices/daily_prices/SPX_History.csv';
+const HISTORY_FROM = '1999-01-01';   // the search covers the same years as before (the arch sample's start)
 const ARCH_VERSION = '9.0.0';
 const ARCH_MEMBER = 'arch/data/sp500/sp500.csv.gz';
 
@@ -146,10 +152,11 @@ function curl(url, file) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      execFileSync('curl', ['-fsS', '-m', '120', '-o', file, url], { stdio: ['ignore', 'ignore', 'pipe'] });
+      execFileSync('curl', ['-fsSL', '-m', '120', '-o', file, url], { stdio: ['ignore', 'ignore', 'pipe'] });
       return true;
     } catch (e) { lastError = e; }
   }
+  fs.rmSync(file, { force: true });   // a refused download must not be read as an empty history
   console.error('download failed: ' + url + ' (' + String(lastError && lastError.message).split('\n')[0] + ')');
   return false;
 }
@@ -163,6 +170,54 @@ function readFredCsv(file) {
     if (v && isFinite(x) && x > 0) out.set(d, x);
   }
   return out;
+}
+function isoOfUsDate(s) {
+  // "MM/DD/YYYY" (Cboe's files) or "YYYY-MM-DD" -> "YYYY-MM-DD"
+  const t = String(s || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(t)) return t.slice(0, 10);
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(t);
+  return m ? m[3] + '-' + m[1].padStart(2, '0') + '-' + m[2].padStart(2, '0') : null;
+}
+function readCboeCsv(file) {
+  // Cboe's daily history files: DATE (MM/DD/YYYY) then OPEN, HIGH, LOW, CLOSE (VIX) or the close alone (SPX)
+  const out = new Map();
+  if (!fs.existsSync(file)) return out;
+  const lines = fs.readFileSync(file, 'utf8').split('\n');
+  const head = lines[0].split(',').map((s) => s.trim().toUpperCase());
+  const col = head.indexOf('CLOSE') >= 0 ? head.indexOf('CLOSE') : head.length === 2 ? 1 : -1;
+  if (head[0] !== 'DATE' || col < 0) return out;
+  for (const line of lines.slice(1)) {
+    const cells = line.split(',');
+    const d = isoOfUsDate(cells[0]);
+    const x = Number(cells[col]);
+    const weekday = d ? new Date(d + 'T00:00:00Z').getUTCDay() : 0;
+    // The market is closed at weekends; Cboe's file has had a stray Sunday row repeating Friday's close.
+    if (d && weekday !== 0 && weekday !== 6 && isFinite(x) && x > 0) out.set(d, x);
+  }
+  return out;
+}
+function dropRepeats(days) {
+  // Cboe's S&P 500 file has days that repeat the previous close (for example 2000-12-22, where the
+  // real close was 2.4% higher). A close that exactly repeats the day before is treated as missing:
+  // the day is skipped, and the next day's change is measured from the last real close.
+  let prev = null, dropped = 0;
+  for (const d of Array.from(days.keys()).sort()) {
+    const v = days.get(d);
+    if (v === prev) { days.delete(d); dropped++; }
+    prev = v;
+  }
+  return dropped;
+}
+async function loadHistory(out, label, sources, minDays) {
+  // Tries each public source in turn and keeps the first one that returns enough days.
+  for (const s of sources) {
+    const file = path.join(out, s.file);
+    if (!fs.existsSync(file) || fs.statSync(file).size === 0) { curl(s.url, file); await sleep(1500); }
+    const days = s.read(file);
+    if (days.size >= minDays) return { days, source: s.name };
+    console.error(label + ' history from ' + s.name + ': ' + days.size + ' days, not enough; trying the next source');
+  }
+  return { days: new Map(), source: null };
 }
 function readArchCsv(file) {
   // Columns: Date (M/D/YYYY), Open, High, Low, Close, Adj Close, Volume
@@ -227,12 +282,12 @@ function dailyPoints(series) {
 }
 
 // ---------- the calendar of trading days with close and VIX ----------
-function buildCalendar(archSpx, fredSpx, cnnSpx, fredVix, cnnVix) {
+function buildCalendar(archSpx, histSpx, cnnSpx, histVix, cnnVix) {
   const spx = new Map(archSpx);
-  for (const [d, v] of fredSpx) spx.set(d, v);
+  for (const [d, v] of histSpx) spx.set(d, v);
   for (const [d, v] of cnnSpx) if (!spx.has(d)) spx.set(d, v);
-  const vix = new Map(fredVix);
-  for (const [d, v] of cnnVix) vix.set(d, v);          // CNN carries the latest day, FRED lags by one
+  const vix = new Map(histVix);
+  for (const [d, v] of cnnVix) vix.set(d, v);          // CNN carries the latest day; the history files can lag by one
   const vixDays = Array.from(vix.keys()).sort();
   const days = Array.from(spx.keys()).sort();
   let k = -1;
@@ -487,26 +542,42 @@ async function collect() {
     }
   }
 
-  const spxFile = path.join(out, 'fred_SP500.csv');
-  const vixFile = path.join(out, 'fred_VIXCLS.csv');
-  if (!fs.existsSync(spxFile)) { curl(FRED_CSV + 'SP500', spxFile); await sleep(1500); }
-  if (!fs.existsSync(vixFile)) { curl(FRED_CSV + 'VIXCLS', vixFile); await sleep(1500); }
-  const fredSpx = readFredCsv(spxFile);
-  const fredVix = readFredCsv(vixFile);
-  if (fredSpx.size < 2000 || fredVix.size < 5000) throw new Error('the public history files could not be read (S&P 500 ' + fredSpx.size + ' days, VIX ' + fredVix.size + ' days)');
+  // S&P 500 for the years after the arch sample, VIX since 1990.
+  const spxHist = await loadHistory(out, 'S&P 500', [
+    { name: 'FRED', file: 'fred_SP500.csv', url: FRED_CSV + 'SP500', read: readFredCsv },
+    { name: 'Cboe', file: 'cboe_SPX.csv', url: CBOE_SPX_CSV, read: readCboeCsv }
+  ], 2000);
+  const vixHist = await loadHistory(out, 'VIX', [
+    { name: 'FRED', file: 'fred_VIXCLS.csv', url: FRED_CSV + 'VIXCLS', read: readFredCsv },
+    { name: 'Cboe', file: 'cboe_VIX.csv', url: CBOE_VIX_CSV, read: readCboeCsv }
+  ], 5000);
+  const histSpx = spxHist.days;
+  for (const d of Array.from(histSpx.keys())) if (d < HISTORY_FROM) histSpx.delete(d);
+  const repeatsDropped = spxHist.source === 'Cboe' ? dropRepeats(histSpx) : 0;
+  const histVix = vixHist.days;
+  if (!spxHist.source || !vixHist.source) throw new Error('the public history files could not be read (S&P 500 ' + histSpx.size + ' days, VIX ' + histVix.size + ' days)');
   const archFile = fetchArchSample(out);
   const archSpx = archFile ? readArchCsv(archFile) : new Map();
 
-  // The two S&P 500 sources must agree where they overlap, and so must FRED and the board.
+  // The S&P 500 history must agree with the arch sample and with the board where they overlap.
   const checks = [];
   for (const [name, a] of [['arch', archSpx], ['board', cnnSpx]]) {
     let n = 0, worst = 0;
-    for (const [d, v] of a) if (fredSpx.has(d)) { n++; worst = Math.max(worst, Math.abs(v / fredSpx.get(d) - 1)); }
-    checks.push({ source: name, overlapDays: n, largestGapPct: round(worst * 100, 3) });
-    if (n > 20 && worst > 0.002) throw new Error('S&P 500 figures from ' + name + ' and FRED disagree by ' + round(worst * 100, 2) + '%');
+    for (const [d, v] of a) if (histSpx.has(d)) { n++; worst = Math.max(worst, Math.abs(v / histSpx.get(d) - 1)); }
+    checks.push({ source: name, against: spxHist.source, overlapDays: n, largestGapPct: round(worst * 100, 3), repeatsDropped });
+    if (n > 20 && worst > 0.002) throw new Error('S&P 500 figures from ' + name + ' and ' + spxHist.source + ' disagree by ' + round(worst * 100, 2) + '%');
+  }
+  // The VIX history and the board's VIX should agree too. Their closing snapshots can differ by a few
+  // minutes on a single day, so only the typical gap is held to a limit: it catches a misread file.
+  {
+    const gaps = [];
+    for (const [d, v] of cnnVix) if (histVix.has(d)) gaps.push(Math.abs(v / histVix.get(d) - 1));
+    const typical = gaps.length ? median(gaps) : 0;
+    checks.push({ source: 'board VIX', against: vixHist.source, overlapDays: gaps.length, typicalGapPct: round(typical * 100, 3), largestGapPct: round(Math.max(0, ...gaps) * 100, 3) });
+    if (gaps.length > 20 && typical > 0.02) throw new Error('VIX figures from the board and ' + vixHist.source + ' disagree (typical gap ' + round(typical * 100, 2) + '%)');
   }
 
-  let cal = buildCalendar(archSpx, fredSpx, cnnSpx, fredVix, cnnVix);
+  let cal = buildCalendar(archSpx, histSpx, cnnSpx, histVix, cnnVix);
   // Use only the unbroken stretch that ends today: a hole between two sources must not be read as a price move.
   for (let i = cal.length - 1; i > 0; i--) {
     if ((Date.parse(cal[i].d) - Date.parse(cal[i - 1].d)) / 86400000 > 10) {
@@ -558,7 +629,7 @@ async function collect() {
 
   // Today's figures.
   const fgVals = Array.from(fgHist.values());
-  const vixAll = Array.from(fredVix.values());
+  const vixAll = Array.from(histVix.values());
   const vixRank = Math.round(vixAll.filter((v) => v < cal[T].v).length / vixAll.length * 100);
   const yearStart = cal.findLast((x) => x.d < latest.slice(0, 4) + '-01-01');
   const comps = COMPONENTS.map(([key, name]) => ({ name, rating: RATING_JA[String((cnn[key] || {}).rating || '').toLowerCase()] || '' })).filter((c) => c.rating);
@@ -614,7 +685,7 @@ async function collect() {
     recent
   };
 
-  const facts = { v: 1, generated: now.toISOString(), today, analogs, stats, checks, historyFrom: cal[0].d, days: cal.length };
+  const facts = { v: 1, generated: now.toISOString(), today, analogs, stats, checks, sources: { spx: spxHist.source, vix: vixHist.source }, historyFrom: cal[0].d, days: cal.length };
   fs.writeFileSync(path.join(out, 'facts.json'), JSON.stringify(facts, null, 1));
   fs.writeFileSync(path.join(out, 'memo.template.json'), JSON.stringify(template(facts), null, 2));
   console.log(brief(facts, out));
